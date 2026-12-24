@@ -1,0 +1,205 @@
+# Every service with its real image, on separate and temporary databases. Does not touch the main data.
+# Run from the root folder of the project:
+#   docker compose -f tests/docker-compose.yml run --rm --build tests
+#   docker compose -f tests/docker-compose.yml down
+name: warehouse-tests
+
+x-inventory: &inventory {DATABASE_URL: "postgresql://inventory:password@postgres:5432/inventory"}
+x-orders: &orders {DATABASE_URL: "postgresql://orders:password@postgres:5432/orders"}
+x-transactions: &transactions {DATABASE_URL: "postgresql://transactions:password@postgres:5432/transactions"}
+x-alerts: &alerts {MONGO_URL: "mongodb://alerts:password@mongo:27017", MONGO_DB: alerts}
+x-stream: &stream {MONGO_URL: "mongodb://stream:password@mongo:27017", MONGO_DB: stream}
+x-collector: &collector
+  MONGO_URL: mongodb://collector:password@mongo:27017
+  MONGO_DB: collector
+  RETAIL_URL: file:///fixtures/retail.xlsx
+  REVIEWS_URL: file:///fixtures/reviews.csv
+
+services:
+  postgres:
+    image: postgres:17
+    command: ["-c", "max_connections=300"]
+    environment: {POSTGRES_PASSWORD: password}
+    volumes: ["./databases/postgres.sql:/docker-entrypoint-initdb.d/setup.sql:ro"]
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -d transactions"], interval: 1s, retries: 60}
+
+  mongo:
+    image: mongo:7
+    command: ["--wiredTigerCacheSizeGB", "0.25"]
+    environment: {MONGO_INITDB_ROOT_USERNAME: user, MONGO_INITDB_ROOT_PASSWORD: password}
+    volumes: ["./databases/mongo.js:/docker-entrypoint-initdb.d/setup.js:ro"]
+    tmpfs: [/data/db]
+    healthcheck: {test: ["CMD-SHELL", "mongosh --quiet mongodb://stream:password@127.0.0.1:27017 --eval 'db.adminCommand({ping: 1})'"], interval: 2s, retries: 60}
+
+  gateway:
+    image: localhost:5009/api-gateway
+
+  inventory-service:
+    image: localhost:5001/inventory-service
+    command: ["uvicorn", "inventory_service:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment: *inventory
+    networks: {default: {aliases: ["inventory-service.default.svc.cluster.local"]}}
+    depends_on: {postgres: {condition: service_healthy}}
+    deploy: {replicas: 2}
+
+  order-service:
+    image: localhost:5003/order-service
+    command: ["uvicorn", "order-service:app", "--host", "0.0.0.0", "--port", "8001"]
+    environment: *orders
+    networks: {default: {aliases: ["order-service.default.svc.cluster.local"]}}
+    depends_on: {postgres: {condition: service_healthy}}
+    deploy: {replicas: 2}
+
+  load-online-retail-service:
+    image: localhost:5006/load-online-retail-service
+    command: ["uvicorn", "load-online-retail-service:app", "--host", "0.0.0.0", "--port", "8002"]
+    environment: *collector
+    volumes: ["./fixtures:/fixtures:ro"]
+    networks: {default: {aliases: ["load-online-retail-service.default.svc.cluster.local"]}}
+    depends_on: {mongo: {condition: service_healthy}}
+    deploy: {replicas: 2}
+
+  dashboard-service:
+    image: localhost:5004/dashboard-service
+    command: ["uvicorn", "dashboard_service:app", "--host", "0.0.0.0", "--port", "8003"]
+    environment: {}
+    networks: {default: {aliases: ["dashboard-service.default.svc.cluster.local"]}}
+    deploy: {replicas: 1}
+
+  stream-service:
+    image: localhost:5005/stream-service
+    command: ["uvicorn", "stream-service:app", "--host", "0.0.0.0", "--port", "8004"]
+    environment: *stream
+    networks: {default: {aliases: ["stream-service.default.svc.cluster.local"]}}
+    depends_on: {mongo: {condition: service_healthy}}
+    deploy: {replicas: 2}
+
+  transaction-service:
+    image: localhost:5002/transaction-service
+    command: ["uvicorn", "transaction-service:app", "--host", "0.0.0.0", "--port", "8005"]
+    environment: *transactions
+    networks: {default: {aliases: ["transaction-service.default.svc.cluster.local"]}}
+    depends_on: {postgres: {condition: service_healthy}}
+    deploy: {replicas: 2}
+
+  alert-service:
+    image: localhost:5008/alert-service
+    command: ["uvicorn", "alert-service:app", "--host", "0.0.0.0", "--port", "8006"]
+    environment: *alerts
+    networks: {default: {aliases: ["alert-service.default.svc.cluster.local"]}}
+    depends_on: {mongo: {condition: service_healthy}}
+    deploy: {replicas: 2}
+
+  # Replicas whose dependencies are down, to test the behaviour during a failure
+  flaky:
+    build: .
+    command: ["python", "/tests/flaky.py"]
+    volumes: [".:/tests:ro"]
+
+  gateway-without-services:
+    image: localhost:5009/api-gateway
+    environment: {POD_NAMESPACE: missing}
+
+  dashboard-without-orders:
+    image: localhost:5004/dashboard-service
+    command: ["uvicorn", "dashboard_service:app", "--host", "0.0.0.0", "--port", "8003"]
+    environment: {ORDER_URL: "http://127.0.0.1:1"}
+
+  orders-without-inventory:
+    image: localhost:5003/order-service
+    command: ["uvicorn", "order-service:app", "--host", "0.0.0.0", "--port", "8001"]
+    environment: {<<: *orders, INVENTORY_URL: "http://127.0.0.1:1"}
+    depends_on: {postgres: {condition: service_healthy}}
+
+  orders-with-first-reply-lost:
+    image: localhost:5003/order-service
+    command: ["uvicorn", "order-service:app", "--host", "0.0.0.0", "--port", "8001"]
+    environment: {<<: *orders, INVENTORY_URL: "http://flaky:9000/first-lost/inventory-service:8000"}
+    depends_on: {postgres: {condition: service_healthy}}
+
+  orders-with-all-replies-lost:
+    image: localhost:5003/order-service
+    command: ["uvicorn", "order-service:app", "--host", "0.0.0.0", "--port", "8001"]
+    environment: {<<: *orders, INVENTORY_URL: "http://flaky:9000/all-lost/inventory-service:8000"}
+    depends_on: {postgres: {condition: service_healthy}}
+
+  transactions-with-first-reply-lost:
+    image: localhost:5002/transaction-service
+    command: ["uvicorn", "transaction-service:app", "--host", "0.0.0.0", "--port", "8005"]
+    environment: {<<: *transactions, INVENTORY_URL: "http://flaky:9000/first-lost/inventory-service:8000"}
+    depends_on: {postgres: {condition: service_healthy}}
+
+  inventory-without-transactions:
+    image: localhost:5001/inventory-service
+    command: ["uvicorn", "inventory_service:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment: {<<: *inventory, TRANSACTION_URL: "http://127.0.0.1:1"}
+    depends_on: {postgres: {condition: service_healthy}}
+
+  alerts-without-inventory:
+    image: localhost:5008/alert-service
+    command: ["uvicorn", "alert-service:app", "--host", "0.0.0.0", "--port", "8006"]
+    environment: {<<: *alerts, INVENTORY_URL: "http://127.0.0.1:1"}
+    depends_on: {mongo: {condition: service_healthy}}
+
+  collector-without-dataset:
+    image: localhost:5006/load-online-retail-service
+    command: ["uvicorn", "load-online-retail-service:app", "--host", "0.0.0.0", "--port", "8002"]
+    environment: {<<: *collector, RETAIL_URL: "file:///fixtures/missing.xlsx"}
+    volumes: ["./fixtures:/fixtures:ro"]
+    depends_on: {mongo: {condition: service_healthy}}
+
+  collector-without-orders:
+    image: localhost:5006/load-online-retail-service
+    command: ["uvicorn", "load-online-retail-service:app", "--host", "0.0.0.0", "--port", "8002"]
+    environment: {<<: *collector, ORDER_URL: "http://127.0.0.1:1"}
+    volumes: ["./fixtures:/fixtures:ro"]
+    depends_on: {mongo: {condition: service_healthy}}
+
+  collector-with-replies-lost:
+    image: localhost:5006/load-online-retail-service
+    command: ["uvicorn", "load-online-retail-service:app", "--host", "0.0.0.0", "--port", "8002"]
+    environment: {<<: *collector, INVENTORY_URL: "http://flaky:9000/first-lost/inventory-service:8000"}
+    volumes: ["./fixtures:/fixtures:ro"]
+    depends_on: {mongo: {condition: service_healthy}}
+
+  collector-without-reviews:
+    image: localhost:5006/load-online-retail-service
+    command: ["uvicorn", "load-online-retail-service:app", "--host", "0.0.0.0", "--port", "8002"]
+    environment: {<<: *collector, MONGO_URL: "mongodb://user:password@mongo:27017", MONGO_DB: empty, REVIEWS_URL: "file:///fixtures/missing.csv"}
+    volumes: ["./fixtures:/fixtures:ro"]
+    depends_on: {mongo: {condition: service_healthy}}
+
+  stream-without-reviews:
+    image: localhost:5005/stream-service
+    command: ["uvicorn", "stream-service:app", "--host", "0.0.0.0", "--port", "8004"]
+    environment: {<<: *stream, COLLECTOR_URL: "http://collector-without-reviews:8002"}
+    depends_on: {mongo: {condition: service_healthy}}
+
+  stream-with-dying-collector:
+    image: localhost:5005/stream-service
+    command: ["uvicorn", "stream-service:app", "--host", "0.0.0.0", "--port", "8004"]
+    environment: {<<: *stream, REFRESH_SECONDS: "0", COLLECTOR_URL: "http://flaky:9000/once/load-online-retail-service:8002"}
+    depends_on: {mongo: {condition: service_healthy}}
+
+  tests:
+    build: .
+    environment:
+      INVENTORY_DB: postgresql://inventory:password@postgres:5432/inventory
+      ORDERS_DB: postgresql://orders:password@postgres:5432/orders
+      TRANSACTIONS_DB: postgresql://transactions:password@postgres:5432/transactions
+      MONGO_URL: mongodb://user:password@mongo:27017
+    volumes:
+      - .:/tests:ro
+      - ../backend:/backend:ro
+      - ..:/repo:ro
+    depends_on: [gateway, inventory-service, order-service, load-online-retail-service, dashboard-service, stream-service, transaction-service, alert-service, flaky, gateway-without-services, dashboard-without-orders, orders-without-inventory, orders-with-first-reply-lost, orders-with-all-replies-lost, transactions-with-first-reply-lost, inventory-without-transactions, alerts-without-inventory, collector-without-dataset, collector-without-orders, collector-with-replies-lost, collector-without-reviews, stream-without-reviews, stream-with-dying-collector]
+
+  # Tests that need no service at all
+  unit:
+    build: .
+    command: ["pytest", "-q", "-p", "no:cacheprovider", "test_cleaning.py", "test_tools.py"]
+    volumes:
+      - .:/tests:ro
+      - ../backend:/backend:ro
+      - ..:/repo:ro

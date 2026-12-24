@@ -1,17 +1,15 @@
-# استفاده از یک تصویر پایه پایتون
+# Base Python image
 FROM python:3.9-slim
 
-# تنظیم دایرکتوری کاری
+# Working directory
 WORKDIR /app
 
-# کپی فایل‌های مورد نیاز
+# Install the dependencies (before copying the code, so a code change does not download them again)
 COPY requirements.txt .
-COPY order-service.py .
-COPY database.py .
-COPY models.py .
-
-# نصب وابستگی‌ها
 RUN pip install -r requirements.txt
 
-# دستور اجرای میکروسرویس
+# Copy the service files
+COPY order-service.py database.py models.py paging.py internal_api.py ./
+
+# Start the microservice
 CMD ["uvicorn", "order-service:app", "--host", "0.0.0.0", "--port", "5003"]

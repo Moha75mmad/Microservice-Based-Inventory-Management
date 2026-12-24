@@ -1,14 +1,7 @@
-from sqlalchemy import Column, Integer, String, Float
+from sqlalchemy import Column, DateTime, Integer, String
+
 from database import Base
 
-class InventoryItem(Base):
-    __tablename__ = "inventory"
-    id = Column(Integer, primary_key=True, index=True)
-    product_code = Column(String, index=True)
-    name = Column(String)
-    category = Column(String)
-    quantity = Column(Integer)
-    price = Column(Float)
 
 class Order(Base):
     __tablename__ = "orders"
@@ -17,11 +10,11 @@ class Order(Base):
     product_code = Column(String)
     quantity = Column(Integer)
     status = Column(String, default="Pending")
+    batch = Column(String)  # id of the bulk import
 
-class TransactionRecord(Base):
-    __tablename__ = "transactions"
-    id = Column(Integer, primary_key=True, index=True)
-    product_code = Column(String, index=True)
-    change = Column(Integer)
-    transaction_type = Column(String)
-    timestamp = Column(String)
+
+class OrderRequest(Base):
+    """An order whose stock change has no outcome yet. After "expires", the stock change is cancelled"""
+    __tablename__ = "order_requests"
+    reference = Column(String, primary_key=True)
+    expires = Column(DateTime(timezone=True), nullable=False, index=True)

@@ -1,24 +1,29 @@
-# مرحله Build
+# Build stage
 FROM node:16 AS build
 
 WORKDIR /app
 
-# کپی کردن فایل package.json و نصب وابستگی‌ها
+# Copy package.json and install the dependencies
 COPY package.json ./
 RUN npm install
 
-# کپی کل پروژه و اجرای Build
+# Copy the whole project and build it
 COPY . .
 RUN npm run build
 
-# مرحله اجرا
+# Test stage (built only with --target test)
+FROM build AS test
+ENV CI=true
+CMD ["npm", "test"]
+
+# Run stage
 FROM nginx:alpine
 
-# کپی خروجی build به مسیر public در nginx
+# Copy the build output to the nginx public folder
 COPY --from=build /app/build /usr/share/nginx/html
 
-# پورت Nginx
+# Nginx port
 EXPOSE 5007
 
-# اجرای Nginx
+# Start Nginx
 CMD ["nginx", "-g", "daemon off;"]

@@ -1,126 +1,136 @@
-from fastapi import FastAPI, HTTPException, Depends
-from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy.orm import Session
-import pandas as pd
 import os
-from pathlib import Path
-from database import Base, engine, SessionLocal
-from models import InventoryItem, Order, TransactionRecord
+import shutil
+import tempfile
+import urllib.request
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Optional
 
-app = FastAPI()
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+import pandas as pd
+from pydantic import BaseModel, Field
+
+import imports
+import reviews
+from cleaning import clean_products, read_table, split_retail
+from internal_api import call
+from mongo import handle_mongo_errors, mongo
+
+RETAIL_URL = os.getenv(
+    "RETAIL_URL",
+    "https://archive.ics.uci.edu/ml/machine-learning-databases/00352/Online%20Retail.xlsx",
+)
+MAX_UPLOAD_MB = 20
+
+@asynccontextmanager
+async def lifespan(app):
+    imports.Janitor().start()
+    yield
+
+app = FastAPI(lifespan=lifespan)
+handle_mongo_errors(app)
+app.include_router(reviews.router)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # اجازه دسترسی به همه دامنه‌ها
+    allow_origins=["*"],  # allow every origin
     allow_credentials=True,
-    allow_methods=["*"],  # اجازه استفاده از همه متدها
-    allow_headers=["*"],  # اجازه استفاده از همه هدرها
+    allow_methods=["*"],  # allow every method
+    allow_headers=["*"],  # allow every header
 )
 
-# Dependency to get DB session
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+# Raw data from IoT devices
+scans = mongo["iot_scans"]
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
 @app.post("/inventory/load-online-retail")
-def load_online_retail_data(db: Session = Depends(get_db)):
-    data_url = "https://archive.ics.uci.edu/ml/machine-learning-databases/00352/Online%20Retail.xlsx"
-    local_file_path = "Online_Retail.xlsx"  # مسیر ذخیره فایل دانلود شده
+def load_online_retail_data():
+    with imports.data_lock():
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                path = os.path.join(folder, "Online_Retail.xlsx")
+                # Download the Excel file
+                with urllib.request.urlopen(RETAIL_URL, timeout=60) as response, open(path, "wb") as file:
+                    shutil.copyfileobj(response, file)
+                df = pd.read_excel(path)
+            if df.empty:
+                raise HTTPException(status_code=400, detail="Dataset is empty")
+            items, orders, transactions, skipped = split_retail(df, imports.existing_codes(), now())
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to load Online Retail data: {str(e)}")
+        imports.send(items, transactions, orders)
 
+    return {
+        "message": f"{len(items)} items added to inventory, {len(orders)} orders created, and {len(transactions)} transactions recorded from Online Retail dataset. "
+                   f"Left out: {skipped['duplicate']} repeated rows, {skipped['invalid']} returns or invalid rows, {skipped['existing']} rows of products that were already in inventory.",
+        "rows": len(df), "items": len(items), "orders": len(orders), "transactions": len(transactions), "skipped": skipped,
+    }
+
+# Bulk upload of products from a CSV or Excel file
+@app.post("/inventory/upload")
+def upload_products(file: UploadFile = File(...)):
+    content = file.file.read(MAX_UPLOAD_MB * 1024 * 1024 + 1)
+    if len(content) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"The file is larger than {MAX_UPLOAD_MB} MB.")
     try:
-        # دانلود فایل Excel با استفاده از wget
-        os.system(f"wget {data_url} -O {local_file_path}")
+        raw = read_table(file.filename, content)
+        products, skipped = clean_products(raw)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        raise HTTPException(status_code=400, detail="The file could not be read. Check that it is a valid CSV or Excel file.")
 
-        # خواندن فایل Excel به DataFrame
-        df = pd.read_excel(local_file_path)
+    with imports.data_lock():
+        # A product that already exists is not changed
+        known = products["product_code"].isin(imports.existing_codes())
+        products = products[~known]
+        imports.send(products, pd.DataFrame({
+            "product_code": products["product_code"], "change": products["quantity"],
+            "transaction_type": "Add Inventory", "timestamp": now(),
+        }))
+    return {"rows": len(raw), "added": len(products), "skipped": {**skipped, "existing": int(known.sum())}}
 
-        # بررسی وجود داده‌های نامعتبر
-        if df.empty:
-            raise HTTPException(status_code=400, detail="Dataset is empty")
+class Scan(BaseModel):
+    device_id: str = Field(min_length=1, max_length=100)
+    product_code: str = Field(min_length=1, max_length=100)
+    change: int = Field(ge=-1_000_000, le=1_000_000)  # positive: into the warehouse, negative: out
+    scan_id: Optional[str] = Field(None, min_length=1, max_length=100)  # unique id of the scan on the device
 
-        inventory_items = []
-        orders = []
-        customer_orders = {}  # برای جلوگیری از ایجاد سفارش‌های تکراری برای هر مشتری
-        transactions = []  # لیست تراکنش‌ها
+# Ready for IoT barcode scanners. No device is connected to it yet
+@app.post("/inventory/scan")
+def receive_scan(scan: Scan):
+    code = scan.product_code.strip()
+    if scan.change == 0:
+        raise HTTPException(status_code=400, detail="change must not be zero")
 
-        for _, row in df.iterrows():
-            product_code = str(row["StockCode"])
-            name = str(row["Description"])
-            category = "Unknown"
-            quantity = int(row["Quantity"]) if not pd.isna(row["Quantity"]) else 0
-            price = float(row["UnitPrice"]) if not pd.isna(row["UnitPrice"]) else 0.0
-            customer_id = row["CustomerID"]
+    # If a device sends a scan again after a network failure, the stock does not change twice
+    key = f"{scan.device_id}:{scan.scan_id}" if scan.scan_id else uuid.uuid4().hex
+    saved = scans.find_one({"_id": key}) if scan.scan_id else None
+    if saved:
+        return {"message": "Scan was already recorded", "duplicate": True, "quantity": saved["quantity"]}
 
-            # بررسی مقادیر نامعتبر
-            if not product_code or not name:
-                continue  # از افزودن آیتم‌های نامعتبر صرف‌نظر کنید
+    result = call("inventory", "POST", f"{imports.INVENTORY_URL}/internal/stock/change", json={
+        "reference": f"scan:{key}", "product_code": code, "change": scan.change,
+        "transaction_type": "Scan In" if scan.change > 0 else "Scan Out", "timestamp": now(),
+    }).json()
+    document = {**scan.dict(), "product_code": code, "received": datetime.now(timezone.utc), "quantity": result["quantity"]}
+    scans.update_one({"_id": key}, {"$setOnInsert": document}, upsert=True)
+    message = "Scan was already recorded" if result["duplicate"] else "Scan recorded"
+    return {"message": message, "duplicate": result["duplicate"], "quantity": result["quantity"]}
 
-            # بررسی تکراری بودن product_code
-            existing_item = db.query(InventoryItem).filter(InventoryItem.product_code == product_code).first()
-            if existing_item:
-                continue  # اگر product_code تکراری بود، از افزودن آیتم صرف‌نظر کنید
-
-            # ایجاد آیتم موجودی
-            inventory_item = InventoryItem(
-                product_code=product_code,
-                name=name,
-                category=category,
-                quantity=quantity,
-                price=price
-            )
-            inventory_items.append(inventory_item)
-
-            # ثبت تراکنش برای اضافه شدن آیتم به موجودی
-            transaction = TransactionRecord(
-                product_code=product_code,
-                change=quantity,
-                transaction_type="Add Inventory",
-                timestamp=pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
-            )
-            transactions.append(transaction)
-
-            # ایجاد سفارش برای هر مشتری و به‌روزرسانی موجودی به صفر
-            if not pd.isna(customer_id) and customer_id not in customer_orders:
-                order = Order(
-                    customer_name=f"Customer {int(customer_id)}",  # نام مشتری
-                    product_code=product_code,
-                    quantity=quantity,
-                    status="Pending"
-                )
-                orders.append(order)
-                customer_orders[customer_id] = True  # علامت‌گذاری مشتری به عنوان پردازش شده
-
-                # به‌روزرسانی موجودی کالا و تبدیل آن به صفر
-                inventory_item.quantity = 0
-
-                # ثبت تراکنش برای ایجاد سفارش و کاهش موجودی
-                order_transaction = TransactionRecord(
-                    product_code=product_code,
-                    change=-quantity,
-                    transaction_type="Add Order",
-                    timestamp=pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
-                )
-                transactions.append(order_transaction)
-
-        # افزودن آیتم‌ها، سفارش‌ها و تراکنش‌ها به پایگاه داده
-        db.add_all(inventory_items)
-        db.add_all(orders)
-        db.add_all(transactions)
-        db.commit()
-
-        # حذف فایل دانلود شده پس از پردازش (اختیاری)
-        os.remove(local_file_path)
-
-        return {
-            "message": f"{len(inventory_items)} items added to inventory, {len(orders)} orders created, and {len(transactions)} transactions recorded from Online Retail dataset. Inventory quantities updated to zero for ordered items."
-        }
-
-    except Exception as e:
-        db.rollback()
-        # حذف فایل دانلود شده در صورت خطا (اختیاری)
-        if os.path.exists(local_file_path):
-            os.remove(local_file_path)
-        raise HTTPException(status_code=500, detail=f"Failed to load Online Retail data: {str(e)}")
+# Deletes the data of all three services. Does not run at the same time as an import
+@app.post("/clear-all-data")
+def clear_all_data():
+    with imports.data_lock():
+        imports.clear_all()
+    return {"message": "All data (inventory, orders, transactions) cleared successfully"}

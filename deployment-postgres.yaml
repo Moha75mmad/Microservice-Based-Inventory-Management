@@ -1,46 +1,105 @@
 # deployment-postgres.yaml
-apiVersion: apps/v1
-kind: Deployment
+# PostgreSQL with three instances and automatic failover. Needs the CloudNativePG operator (see README).
+# One instance is the primary and the other two hold a complete, up-to-date copy of the data. If the primary fails,
+# one of them takes its place, and the service warehouse-db-rw always points to the primary.
+# Every microservice has its own database and user, and has no access to the tables of the others.
+apiVersion: v1
+kind: Secret
 metadata:
-  name: postgres
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: postgres
-  template:
-    metadata:
-      labels:
-        app: postgres
-    spec:
-      containers:
-      - name: postgres
-        image: postgres:13
-        env:
-        - name: POSTGRES_USER
-          value: "user"
-        - name: POSTGRES_PASSWORD
-          value: "password"
-        - name: POSTGRES_DB
-          value: "mydatabase"
-        ports:
-        - containerPort: 5432
-        volumeMounts:
-        - mountPath: /var/lib/postgresql/data
-          name: postgres-data
-      volumes:
-      - name: postgres-data
-        persistentVolumeClaim:
-          claimName: postgres-pvc
+  name: inventory-db
+type: kubernetes.io/basic-auth
+stringData:
+  username: "inventory"
+  password: "password"
+  uri: "postgresql://inventory:password@warehouse-db-rw:5432/inventory"
 ---
 apiVersion: v1
-kind: Service
+kind: Secret
 metadata:
-  name: postgres-service
+  name: orders-db
+type: kubernetes.io/basic-auth
+stringData:
+  username: "orders"
+  password: "password"
+  uri: "postgresql://orders:password@warehouse-db-rw:5432/orders"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: transactions-db
+type: kubernetes.io/basic-auth
+stringData:
+  username: "transactions"
+  password: "password"
+  uri: "postgresql://transactions:password@warehouse-db-rw:5432/transactions"
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: warehouse-db
 spec:
-  selector:
-    app: postgres
-  ports:
-  - protocol: TCP
-    port: 5432
-    targetPort: 5432
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:17
+  bootstrap:
+    initdb:
+      database: inventory
+      owner: inventory
+      secret:
+        name: inventory-db
+  managed:
+    roles:
+    - name: orders
+      ensure: present
+      login: true
+      passwordSecret:
+        name: orders-db
+    - name: transactions
+      ensure: present
+      login: true
+      passwordSecret:
+        name: transactions-db
+  postgresql:
+    parameters:
+      max_connections: "300"  # up to six replicas of each service connect to it
+      shared_buffers: "128MB"
+    # Every commit must have reached at least one other instance, so nothing is lost when the primary fails
+    synchronous:
+      method: any
+      number: 1
+  # Before it starts, a new primary waits until it is certain that the old one has stopped (the default is 15 seconds)
+  primaryLease:
+    leaseDurationSeconds: 9
+    renewDeadlineSeconds: 5
+    retryPeriodSeconds: 1
+  # On shutdown, don't wait for the services to close their connections
+  smartShutdownTimeout: 2
+  stopDelay: 30
+  storage:
+    size: 2Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 768Mi
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: orders
+spec:
+  name: orders
+  owner: orders
+  cluster:
+    name: warehouse-db
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: transactions
+spec:
+  name: transactions
+  owner: transactions
+  cluster:
+    name: warehouse-db

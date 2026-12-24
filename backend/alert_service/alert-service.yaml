@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alert-service
+spec:
+  replicas: 3  # only one replica does the monitoring, the others are ready to take over
+  selector:
+    matchLabels:
+      app: alert-service
+  template:
+    metadata:
+      labels:
+        app: alert-service
+    spec:
+      # On a cluster with several nodes, the replicas are spread across them
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app: alert-service
+      containers:
+      - name: alert-service
+        image: localhost:5008/alert-service  # image in the local registry
+        ports:
+        - containerPort: 5008
+        env:
+        - name: MONGO_URL
+          valueFrom:
+            secretKeyRef:
+              name: mongo-alerts
+              key: uri
+        - name: MONGO_DB
+          value: "alerts"
+        - name: ALERT_THRESHOLD  # alert when stock is below this number
+          value: "5"
+        resources:
+          requests:
+            cpu: 50m
+            memory: 96Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 5008
+          periodSeconds: 5
+          timeoutSeconds: 5
+        lifecycle:
+          preStop:  # time to finish the requests in progress
+            exec:
+              command: ["sleep", "5"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alert-service
+spec:
+  selector:
+    app: alert-service
+  ports:
+  - protocol: TCP
+    port: 8006  # port inside the cluster
+    targetPort: 5008  # container port
+  type: ClusterIP  # reachable from outside only through the API gateway

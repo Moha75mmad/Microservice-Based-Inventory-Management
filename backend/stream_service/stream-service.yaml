@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   name: stream-service
 spec:
-  replicas: 1
+  replicas: 3
   selector:
     matchLabels:
       app: stream-service
@@ -12,14 +12,44 @@ spec:
       labels:
         app: stream-service
     spec:
+      # On a cluster with several nodes, the replicas are spread across them
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app: stream-service
       containers:
       - name: stream-service
-        image: localhost:5005/stream-service  # نام Docker Image شما
+        image: localhost:5005/stream-service  # image in the local registry
         ports:
         - containerPort: 5005
         env:
-        - name: DATABASE_URL
-          value: "postgresql://user:password@postgres-service:5432/mydatabase"
+        - name: MONGO_URL
+          valueFrom:
+            secretKeyRef:
+              name: mongo-stream
+              key: uri
+        - name: MONGO_DB
+          value: "stream"
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 384Mi
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 5005
+          periodSeconds: 5
+          timeoutSeconds: 5
+        lifecycle:
+          preStop:  # time to finish the requests in progress
+            exec:
+              command: ["sleep", "5"]
 ---
 apiVersion: v1
 kind: Service
@@ -30,6 +60,6 @@ spec:
     app: stream-service
   ports:
   - protocol: TCP
-    port: 8004  # پورت خارجی
-    targetPort: 5005  # پورت داخلی
-  type: LoadBalancer
+    port: 8004  # port inside the cluster
+    targetPort: 5005  # container port
+  type: ClusterIP  # reachable from outside only through the API gateway

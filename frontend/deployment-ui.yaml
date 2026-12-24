@@ -1,10 +1,9 @@
-# deployment-ui.yaml
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: warehouse-ui
 spec:
-  replicas: 1
+  replicas: 3
   selector:
     matchLabels:
       app: warehouse-ui
@@ -13,21 +12,46 @@ spec:
       labels:
         app: warehouse-ui
     spec:
+      # On a cluster with several nodes, the replicas are spread across them
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app: warehouse-ui
       containers:
       - name: warehouse-ui
         image: localhost:5007/warehouse-ui:latest
         ports:
         - containerPort: 80
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: 250m
+            memory: 128Mi
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 80
+          periodSeconds: 5
+          timeoutSeconds: 5
+        lifecycle:
+          preStop:  # time to finish the requests in progress
+            exec:
+              command: ["sleep", "5"]
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: warehouse-ui-service
 spec:
-  type: LoadBalancer
   selector:
     app: warehouse-ui
   ports:
   - protocol: TCP
-    port: 80
-    targetPort: 80
+    port: 80  # external port: http://localhost
+    targetPort: 80  # container port
+  type: LoadBalancer

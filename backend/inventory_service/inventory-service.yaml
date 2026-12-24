@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   name: inventory-service
 spec:
-  replicas: 1
+  replicas: 3
   selector:
     matchLabels:
       app: inventory-service
@@ -12,14 +12,44 @@ spec:
       labels:
         app: inventory-service
     spec:
+      # On a cluster with several nodes, the replicas are spread across them
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app: inventory-service
       containers:
       - name: inventory-service
-        image: localhost:5001/inventory-service  # نام Docker Image شما
+        image: localhost:5001/inventory-service  # image in the local registry
         ports:
         - containerPort: 5001
         env:
         - name: DATABASE_URL
-          value: "postgresql://user:password@postgres-service:5432/mydatabase"
+          valueFrom:
+            secretKeyRef:
+              name: inventory-db
+              key: uri
+        - name: LOW_STOCK_THRESHOLD  # the report counts stock below this number as low
+          value: "10"
+        resources:
+          requests:
+            cpu: 50m
+            memory: 160Mi
+          limits:
+            cpu: "1"
+            memory: 512Mi
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 5001
+          periodSeconds: 5
+          timeoutSeconds: 5
+        lifecycle:
+          preStop:  # time to finish the requests in progress
+            exec:
+              command: ["sleep", "5"]
 ---
 apiVersion: v1
 kind: Service
@@ -30,6 +60,6 @@ spec:
     app: inventory-service
   ports:
   - protocol: TCP
-    port: 8000  # پورت خارجی
-    targetPort: 5001  # پورت داخلی
-  type: LoadBalancer
+    port: 8000  # port inside the cluster
+    targetPort: 5001  # container port
+  type: ClusterIP  # reachable from outside only through the API gateway

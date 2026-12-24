@@ -1,0 +1,196 @@
+# deployment-mongo.yaml
+# MongoDB with three members (replica set) for non-relational data: customer reviews, alert events and IoT scans.
+# If the primary fails, the other two elect a new primary within a few seconds.
+# Every microservice has its own database and user.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mongo-admin
+stringData:
+  username: "user"
+  password: "password"
+  keyfile: "d2FyZWhvdXNlLXJlcGxpY2Etc2V0LWludGVybmFsLWtleS1jaGFuZ2UtbWU="  # shared key the members use to talk to each other
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mongo-alerts
+stringData:
+  uri: "mongodb://alerts:password@mongo-0.mongo:27017,mongo-1.mongo:27017,mongo-2.mongo:27017/?replicaSet=rs0&authSource=admin&w=majority"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mongo-collector
+stringData:
+  uri: "mongodb://collector:password@mongo-0.mongo:27017,mongo-1.mongo:27017,mongo-2.mongo:27017/?replicaSet=rs0&authSource=admin&w=majority"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mongo-stream
+stringData:
+  uri: "mongodb://stream:password@mongo-0.mongo:27017,mongo-1.mongo:27017,mongo-2.mongo:27017/?replicaSet=rs0&authSource=admin&w=majority"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongo
+spec:
+  clusterIP: None  # every member has its own fixed name: mongo-0.mongo
+  publishNotReadyAddresses: true
+  selector:
+    app: mongo
+  ports:
+  - protocol: TCP
+    port: 27017
+    targetPort: 27017
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mongo
+spec:
+  serviceName: mongo
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: mongo
+  template:
+    metadata:
+      labels:
+        app: mongo
+    spec:
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app: mongo
+      containers:
+      - name: mongo
+        image: mongo:7
+        command:
+        - bash
+        - -c
+        - |
+          install -m 400 -o mongodb -g mongodb /etc/mongo-key/keyfile /tmp/keyfile
+          # The admin user is created only on the first member and is copied to the others
+          [ "$HOSTNAME" = mongo-0 ] || unset MONGO_INITDB_ROOT_USERNAME MONGO_INITDB_ROOT_PASSWORD
+          exec docker-entrypoint.sh mongod --replSet rs0 --keyFile /tmp/keyfile --bind_ip_all --wiredTigerCacheSizeGB 0.25
+        env:
+        - name: MONGO_INITDB_ROOT_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: mongo-admin
+              key: username
+        - name: MONGO_INITDB_ROOT_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: mongo-admin
+              key: password
+        ports:
+        - containerPort: 27017
+        resources:
+          requests:
+            cpu: 100m
+            memory: 192Mi
+          limits:
+            cpu: "1"
+            memory: 640Mi
+        readinessProbe:
+          tcpSocket:
+            port: 27017
+          periodSeconds: 5
+        volumeMounts:
+        - mountPath: /data/db
+          name: data
+        - mountPath: /etc/mongo-key
+          name: key
+          readOnly: true
+      volumes:
+      - name: key
+        secret:
+          secretName: mongo-admin
+          items:
+          - key: keyfile
+            path: keyfile
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes:
+        - ReadWriteOnce
+      resources:
+        requests:
+          storage: 1Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mongo-setup
+data:
+  setup.js: |
+    // This script is safe to run again
+    const hosts = [0, 1, 2].map(i => `mongo-${i}.mongo:27017`);
+    const login = `${process.env.ADMIN}:${process.env.PASSWORD}`;
+    const retry = (what, action) => {
+      for (let n = 1; ; n++) {
+        try { return action(); } catch (e) {
+          if (n === 90) throw e;
+          print(`Waiting for ${what}: ${e.message}`);
+          sleep(2000);
+        }
+      }
+    };
+    for (const host of hosts) retry(host, () => new Mongo(`mongodb://${host}/?directConnection=true`).getDB("admin").hello());
+    retry("the replica set", () => {
+      const admin = new Mongo(`mongodb://${login}@${hosts[0]}/?directConnection=true`).getDB("admin");
+      try { admin.adminCommand({ replSetGetStatus: 1 }); return; } catch (e) { if (e.codeName !== "NotYetInitialized") throw e; }
+      admin.adminCommand({ replSetInitiate: {
+        _id: "rs0",
+        members: hosts.map((host, i) => ({ _id: i, host })),
+        settings: { electionTimeoutMillis: 3000, heartbeatIntervalMillis: 1000, heartbeatTimeoutSecs: 3 },
+      } });
+    });
+    retry("the primary", () => {
+      const admin = new Mongo(`mongodb://${login}@${hosts.join(",")}/?replicaSet=rs0&w=majority`).getDB("admin");
+      for (const name of ["alerts", "collector", "stream"]) {
+        if (!admin.getUser(name)) admin.createUser({ user: name, pwd: "password", roles: [{ role: "readWrite", db: name }] });
+      }
+    });
+    print("The replica set and its users are ready.");
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mongo-setup
+spec:
+  backoffLimit: 5
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: setup
+        image: mongo:7
+        command: ["mongosh", "--quiet", "--nodb", "/setup/setup.js"]
+        env:
+        - name: ADMIN
+          valueFrom:
+            secretKeyRef:
+              name: mongo-admin
+              key: username
+        - name: PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: mongo-admin
+              key: password
+        volumeMounts:
+        - mountPath: /setup
+          name: setup
+      volumes:
+      - name: setup
+        configMap:
+          name: mongo-setup

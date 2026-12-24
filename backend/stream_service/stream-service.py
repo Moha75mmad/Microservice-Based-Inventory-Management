@@ -1,89 +1,71 @@
+import os
+import time
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-import pandas as pd
-import os
-from pathlib import Path
-import threading
+from pymongo import ReturnDocument
+
+from internal_api import ServiceError, call
+from mongo import handle_mongo_errors, mongo
 
 app = FastAPI()
+handle_mongo_errors(app)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # اجازه دسترسی به همه دامنه‌ها
+    allow_origins=["*"],  # allow every origin
     allow_credentials=True,
-    allow_methods=["*"],  # اجازه استفاده از همه متدها
-    allow_headers=["*"],  # اجازه استفاده از همه هدرها
+    allow_methods=["*"],  # allow every method
+    allow_headers=["*"],  # allow every header
 )
 
-# تنظیمات استریم
-stream_lock = threading.Lock()
-STREAM_POSITION_FILE = "stream_position.txt"
-DATASET_URL = "https://drive.usercontent.google.com/u/0/uc?id=1IHM2en4-A4-1QDgYovzPuWFL1QiSPI1M&export=download"
-DATASET_PATH = "customer_reviews.csv"
-df_stream = None
+# The data collection service downloads, cleans and stores the reviews
+COLLECTOR_URL = os.getenv("COLLECTOR_URL", "http://load-online-retail-service:8002")
+WINDOW = 20
+REFRESH_SECONDS = float(os.getenv("REFRESH_SECONDS", "600"))
 
-def load_stream_dataset():
-    global df_stream
-    if df_stream is None:
-        # دانلود دیتاست با curl
-        if not Path(DATASET_PATH).exists():
-            os.system(f"curl -L '{DATASET_URL}' -o {DATASET_PATH}")
-        
-        # خواندن فایل CSV با کدگذاری مناسب
-        try:
-            df_stream = pd.read_csv(DATASET_PATH, encoding='latin1')
-        except UnicodeDecodeError:
-            df_stream = pd.read_csv(DATASET_PATH, encoding='utf-8')
-        
-        # تغییر نام ستون‌ها (متناسب با دیتاست واقعی)
-        df_stream = df_stream.rename(columns={
-            'Customer name': 'customer_name',  
-            'Rating': 'rating',                
-            'Category': 'category',            
-            'Comments': 'comments'             
-        })
+# The current position of the stream is in MongoDB, so all replicas of the service share it
+state = mongo["stream_state"]
+cache = {"reviews": [], "loaded": 0.0}
 
-def get_stream_position():
+
+def get_reviews():
+    """A copy of the reviews stays in memory, so the stream goes on if the collection service is down for a while"""
+    if cache["reviews"] and time.monotonic() - cache["loaded"] < REFRESH_SECONDS:
+        return cache["reviews"]
     try:
-        with open(STREAM_POSITION_FILE, "r") as f:
-            return int(f.read().strip())
-    except:
-        return 0
+        found, total = [], 1
+        while len(found) < total:
+            page = call("data collection", "GET", f"{COLLECTOR_URL}/internal/reviews", timeout=40,
+                        params={"after": found[-1]["id"] if found else -1}).json()
+            total = page["total"]
+            if not page["reviews"]:
+                break
+            found += page["reviews"]
+        cache["reviews"] = found
+    except ServiceError as error:
+        if not cache["reviews"]:
+            raise ServiceError(503, error.detail, final=False)
+    cache["loaded"] = time.monotonic()
+    return cache["reviews"]
 
-def update_stream_position(pos):
-    with open(STREAM_POSITION_FILE, "w") as f:
-        f.write(str(pos))
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
 
 @app.get("/stream_data")
 def stream_data():
-    with stream_lock:
-        load_stream_dataset()
-        
-        # بررسی محتویات df_stream
-        #print("DataFrame Columns:", df_stream.columns)
-        #print("First few rows of DataFrame:", df_stream.head())
-        
-        current_pos = get_stream_position()
-        total_records = len(df_stream)
-        
-        # Reset position اگر به انتها رسید
-        if current_pos >= total_records:
-            current_pos = 0
-            update_stream_position(0)
-        
-        # محاسبه محدوده داده‌ها (همواره 20 آیتم)
-        start_idx = max(0, current_pos - 19)
-        end_idx = current_pos + 1
-        
-        chunk = df_stream.iloc[start_idx:end_idx]
-        result = [
-            {
-                "customer_name": row["customer_name"],
-                "rating": int(float(row["rating"].split()[0])) if row["rating"] else 0,  # تبدیل بخش عددی به int
-                "category": row["category"],
-                "comments": row["comments"]
-            } for _, row in chunk.iterrows()
-        ]
-        
-        update_stream_position(current_pos + 1)
-        return result
+    reviews = get_reviews()
+    if not reviews:
+        return []
+
+    # Atomic increment, so two simultaneous requests never get the same position
+    position = state.find_one_and_update(
+        {"_id": "position"}, {"$inc": {"value": 1}}, upsert=True, return_document=ReturnDocument.AFTER
+    )["value"] - 1
+
+    # After the last review, the stream starts from the beginning
+    current = position % len(reviews)
+    return reviews[max(0, current - WINDOW + 1):current + 1]

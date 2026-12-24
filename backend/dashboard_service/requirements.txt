@@ -1,6 +1,3 @@
 fastapi
 uvicorn
-sqlalchemy
-pandas
-psycopg2-binary
-openpyxl
+httpx

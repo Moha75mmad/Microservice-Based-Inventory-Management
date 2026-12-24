@@ -1,0 +1,84 @@
+# API gateway: the only entrance to the system from outside. Every route is sent to its own microservice.
+# The values in ${...} are filled in when the container starts.
+
+# Service addresses are looked up in the cluster DNS each time, so deleting and recreating a service causes no problem
+resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ipv6=off;
+
+map $uri $service {
+    default                            "";
+    /inventory/load-online-retail      load-online-retail-service:8002;
+    /inventory/upload                  load-online-retail-service:8002;
+    /inventory/scan                    load-online-retail-service:8002;
+    ~^/inventory/                      inventory-service:8000;
+    ~^/orders(/|$)                     order-service:8001;
+    ~^/transactions(/|$)               transaction-service:8005;
+    /clear-all-data                    load-online-retail-service:8002;
+    ~^/alerts(/|$)                     alert-service:8006;
+    /dashboard                         dashboard-service:8003;
+    /stream_data                       stream-service:8004;
+}
+
+# Full name of the service in the cluster DNS
+map $service $upstream {
+    ~^(?<name>[a-z-]+):(?<port>\d+)$   $name.${POD_NAMESPACE}.svc.cluster.local:$port;
+}
+
+log_format gateway '$remote_addr "$request" $status -> $service $request_time';
+
+server {
+    listen 8080;
+    server_tokens off;
+    access_log /dev/stdout gateway;
+
+    client_max_body_size 25m;  # for uploading product files
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_connect_timeout 3s;
+    proxy_read_timeout 60s;
+
+    # The gateway's own errors are JSON too, like those of the services
+    error_page 404 @unknown;
+    error_page 502 503 504 @unavailable;
+    error_page 413 @too_large;
+
+    location = /health {
+        access_log off;
+        default_type application/json;
+        return 200 '{"status":"ok"}';
+    }
+
+    # Processing the large dataset takes several minutes or more
+    location = /inventory/load-online-retail {
+        proxy_read_timeout 1h;
+        proxy_pass http://$upstream;
+    }
+
+    location / {
+        if ($service = "") { return 404; }
+        proxy_pass http://$upstream;
+    }
+
+    location @unknown {
+        internal;
+        default_type application/json;
+        add_header Access-Control-Allow-Origin * always;
+        return 404 '{"detail":"The API gateway has no service for this address."}';
+    }
+
+    location @unavailable {
+        internal;
+        default_type application/json;
+        add_header Access-Control-Allow-Origin * always;
+        return 503 '{"detail":"This service is not responding right now. Try again in a moment."}';
+    }
+
+    location @too_large {
+        internal;
+        default_type application/json;
+        add_header Access-Control-Allow-Origin * always;
+        return 413 '{"detail":"The file is too large."}';
+    }
+}
