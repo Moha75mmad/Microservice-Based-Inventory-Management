@@ -273,21 +273,21 @@ The test simulates 100 users for one hour. Each user sends one transaction every
 
 ```powershell
 docker build -t warehouse-jmeter loadtest
-mkdir loadtest/results/one-hour
-docker run --rm --add-host host.docker.internal:host-gateway -v "${PWD}/loadtest/results/one-hour:/out" warehouse-jmeter -l /out/results.jtl -j /out/jmeter.log -e -o /out/report "-Jusers=100" "-Jinterval=0.6667" "-Jduration=3600" "-Jrun=one-hour"
-python loadtest/summary.py loadtest/results/one-hour
+mkdir loadtest/results/my-run
+docker run --rm --add-host host.docker.internal:host-gateway -v "${PWD}/loadtest/results/my-run:/out" warehouse-jmeter -l /out/results.jtl -j /out/jmeter.log -e -o /out/report "-Jusers=100" "-Jinterval=0.6667" "-Jduration=3600" "-Jrun=my-run"
+python loadtest/summary.py loadtest/results/my-run
 ```
 
 **Linux and macOS**
 
 ```bash
 docker build -t warehouse-jmeter loadtest
-mkdir -p loadtest/results/one-hour
-docker run --rm --add-host host.docker.internal:host-gateway -v "${PWD}/loadtest/results/one-hour:/out" warehouse-jmeter -l /out/results.jtl -j /out/jmeter.log -e -o /out/report "-Jusers=100" "-Jinterval=0.6667" "-Jduration=3600" "-Jrun=one-hour"
-python3 loadtest/summary.py loadtest/results/one-hour
+mkdir -p loadtest/results/my-run
+docker run --rm --add-host host.docker.internal:host-gateway -v "${PWD}/loadtest/results/my-run:/out" warehouse-jmeter -l /out/results.jtl -j /out/jmeter.log -e -o /out/report "-Jusers=100" "-Jinterval=0.6667" "-Jduration=3600" "-Jrun=my-run"
+python3 loadtest/summary.py loadtest/results/my-run
 ```
 
-The full report is in `loadtest/results/one-hour/report/index.html`. To change the load, use `-Jusers`, `-Jinterval` (seconds between two transactions of one user), `-Jduration` and `-Jramp` (both in seconds), and `-Jproducts`. Before another run, use a new folder name, because JMeter does not write over an existing report.
+The full report is in `loadtest/results/my-run/report/index.html`. To change the load, use `-Jusers`, `-Jinterval` (seconds between two transactions of one user), `-Jduration` and `-Jramp` (both in seconds), and `-Jproducts`. Before another run, use a new folder name, because JMeter does not write over an existing report.
 
 The load test writes to the live databases. All its product codes start with `JMT-`; to remove them afterwards:
 
@@ -297,12 +297,16 @@ python tools/remove_test_rows.py JMT-
 
 ### Measured results
 
-Two short runs of 45 seconds each, on a single Docker Desktop node with 7.6 GB of memory and about 500,000 transactions already stored:
+The full one-hour run and a short run without pauses, on a single Docker Desktop node with 7.6 GB of memory and about 500,000 transactions already stored:
 
-| Load | Throughput | Average response | 95th percentile | Errors |
-|---|---|---|---|---|
-| 100 users, one transaction every 0.67 s each | 135 per second | 31 ms | 50 ms | 0 |
-| 50 users without pauses | 364 per second | 134 ms | 261 ms | 0 |
+| Load | Duration | Transactions | Throughput | Average response | 95th percentile | Errors |
+|---|---|---|---|---|---|---|
+| 100 users, one transaction every 0.67 s each | 1 hour | 539,041 | 150 per second | 33 ms | 57 ms | 0 |
+| 50 users without pauses | 45 seconds | 16,437 | 364 per second | 134 ms | 261 ms | 0 |
+
+In the one-hour run, 99% of the requests finished within about 89 ms and the slowest took 522 ms. Afterwards the stock of all 200 test products matched their transactions exactly, and every one of the 269,546 confirmed orders was in the transaction log.
+
+The summary of that run is in [`summary.txt`](loadtest/results/one-hour/summary.txt). The JMeter report with its charts is in `loadtest/results/one-hour/report`; open its `index.html` in a browser after cloning, because GitHub shows only its source.
 
 In the PostgreSQL failover test, new orders were refused for about 16 seconds and none of the 2,405 confirmed orders was lost.
 

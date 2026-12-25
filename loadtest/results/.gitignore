@@ -1,0 +1,7 @@
+# Test output stays local, except the report of the one-hour run.
+*
+!.gitignore
+!one-hour/
+!one-hour/summary.txt
+!one-hour/report/
+!one-hour/report/**

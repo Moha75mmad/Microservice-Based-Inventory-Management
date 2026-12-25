@@ -335,9 +335,9 @@ python tests/failover.py mongo
 
 ```powershell
 docker build -t warehouse-jmeter loadtest
-mkdir loadtest/results/one-hour
-docker run --rm --add-host host.docker.internal:host-gateway -v "${PWD}/loadtest/results/one-hour:/out" warehouse-jmeter -l /out/results.jtl -j /out/jmeter.log -e -o /out/report "-Jusers=100" "-Jinterval=0.6667" "-Jduration=3600" "-Jrun=one-hour"
-python loadtest/summary.py loadtest/results/one-hour
+mkdir loadtest/results/my-run
+docker run --rm --add-host host.docker.internal:host-gateway -v "${PWD}/loadtest/results/my-run:/out" warehouse-jmeter -l /out/results.jtl -j /out/jmeter.log -e -o /out/report "-Jusers=100" "-Jinterval=0.6667" "-Jduration=3600" "-Jrun=my-run"
+python loadtest/summary.py loadtest/results/my-run
 ```
 
 <div dir="rtl">
@@ -348,14 +348,14 @@ python loadtest/summary.py loadtest/results/one-hour
 
 ```bash
 docker build -t warehouse-jmeter loadtest
-mkdir -p loadtest/results/one-hour
-docker run --rm --add-host host.docker.internal:host-gateway -v "${PWD}/loadtest/results/one-hour:/out" warehouse-jmeter -l /out/results.jtl -j /out/jmeter.log -e -o /out/report "-Jusers=100" "-Jinterval=0.6667" "-Jduration=3600" "-Jrun=one-hour"
-python3 loadtest/summary.py loadtest/results/one-hour
+mkdir -p loadtest/results/my-run
+docker run --rm --add-host host.docker.internal:host-gateway -v "${PWD}/loadtest/results/my-run:/out" warehouse-jmeter -l /out/results.jtl -j /out/jmeter.log -e -o /out/report "-Jusers=100" "-Jinterval=0.6667" "-Jduration=3600" "-Jrun=my-run"
+python3 loadtest/summary.py loadtest/results/my-run
 ```
 
 <div dir="rtl">
 
-گزارش کامل در ‎`loadtest/results/one-hour/report/index.html`‎ است. برای تغییر بار از گزینه‌های ‎`-Jusers`‎، ‎`-Jinterval`‎ (فاصله‌ی دو تراکنش یک کاربر به ثانیه)، ‎`-Jduration`‎ و ‎`-Jramp`‎ (هر دو به ثانیه) و ‎`-Jproducts`‎ استفاده کنید. برای اجرای بعدی نام پوشه را عوض کنید، چون JMeter روی گزارش قبلی نمی‌نویسد.
+گزارش کامل در ‎`loadtest/results/my-run/report/index.html`‎ است. برای تغییر بار از گزینه‌های ‎`-Jusers`‎، ‎`-Jinterval`‎ (فاصله‌ی دو تراکنش یک کاربر به ثانیه)، ‎`-Jduration`‎ و ‎`-Jramp`‎ (هر دو به ثانیه) و ‎`-Jproducts`‎ استفاده کنید. برای اجرای بعدی نام پوشه را عوض کنید، چون JMeter روی گزارش قبلی نمی‌نویسد.
 
 تست بار روی دیتابیس اصلی می‌نویسد. کد همه‌ی کالاهایش با ‎`JMT-`‎ شروع می‌شود و بعد از تست این‌طور پاک می‌شوند:
 
@@ -369,12 +369,16 @@ python tools/remove_test_rows.py JMT-
 
 ### نتایج اندازه‌گیری
 
-دو اجرای کوتاه ۴۵ ثانیه‌ای، روی یک نود Docker Desktop با ۷٫۶ گیگابایت رم و حدود ۵۰۰٬۰۰۰ تراکنش از قبل ذخیره‌شده:
+اجرای کامل یک‌ساعته و یک اجرای کوتاه بدون مکث، روی یک نود Docker Desktop با ۷٫۶ گیگابایت رم و حدود ۵۰۰٬۰۰۰ تراکنش از قبل ذخیره‌شده:
 
-| بار | توان عملیاتی | میانگین پاسخ | صدک ۹۵ | خطا |
-|---|---|---|---|---|
-| ۱۰۰ کاربر، هر کدام یک تراکنش در هر ۰٫۶۷ ثانیه | ۱۳۵ در ثانیه | ۳۱ میلی‌ثانیه | ۵۰ میلی‌ثانیه | ۰ |
-| ۵۰ کاربر بدون مکث | ۳۶۴ در ثانیه | ۱۳۴ میلی‌ثانیه | ۲۶۱ میلی‌ثانیه | ۰ |
+| بار | مدت | تراکنش | توان عملیاتی | میانگین پاسخ | صدک ۹۵ | خطا |
+|---|---|---|---|---|---|---|
+| ۱۰۰ کاربر، هر کدام یک تراکنش در هر ۰٫۶۷ ثانیه | ۱ ساعت | ۵۳۹٬۰۴۱ | ۱۵۰ در ثانیه | ۳۳ میلی‌ثانیه | ۵۷ میلی‌ثانیه | ۰ |
+| ۵۰ کاربر بدون مکث | ۴۵ ثانیه | ۱۶٬۴۳۷ | ۳۶۴ در ثانیه | ۱۳۴ میلی‌ثانیه | ۲۶۱ میلی‌ثانیه | ۰ |
+
+در اجرای یک‌ساعته، ۹۹٪ درخواست‌ها در حدود ۸۹ میلی‌ثانیه یا کمتر پاسخ گرفتند و کندترین پاسخ ۵۲۲ میلی‌ثانیه بود. بعد از تست، موجودی هر ۲۰۰ کالای آزمایشی دقیقاً با تراکنش‌هایش یکی بود و همه‌ی ۲۶۹٬۵۴۶ سفارش تأییدشده در فهرست تراکنش‌ها ثبت شده بودند.
+
+خلاصه‌ی این اجرا در ‎[`summary.txt`](loadtest/results/one-hour/summary.txt)‎ است. گزارش JMeter با نمودارهایش در ‎`loadtest/results/one-hour/report`‎ قرار دارد. بعد از clone فایل ‎`index.html`‎ آن را در مرورگر باز کنید، چون گیت‌هاب فقط کد آن را نشان می‌دهد.
 
 در تست قطعی PostgreSQL، ثبت سفارش جدید حدود ۱۶ ثانیه رد می‌شد و هیچ‌کدام از ۲٬۴۰۵ سفارش تأییدشده گم نشد.
 
