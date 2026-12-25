@@ -297,16 +297,19 @@ python tools/remove_test_rows.py JMT-
 
 ### Measured results
 
-The full one-hour run and a short run without pauses, on a single Docker Desktop node with 7.6 GB of memory and about 500,000 transactions already stored:
+The full one-hour run and two short runs, on a single Docker Desktop node with 7.6 GB of memory and about 500,000 transactions already stored:
 
 | Load | Duration | Transactions | Throughput | Average response | 95th percentile | Errors |
 |---|---|---|---|---|---|---|
 | 100 users, one transaction every 0.67 s each | 1 hour | 539,041 | 150 per second | 33 ms | 57 ms | 0 |
+| 1,000 users at the same time, one transaction every 6.67 s each | 75 seconds | 10,706 | 142 per second | 25 ms | 45 ms | 0 |
 | 50 users without pauses | 45 seconds | 16,437 | 364 per second | 134 ms | 261 ms | 0 |
 
 In the one-hour run, 99% of the requests finished within about 89 ms and the slowest took 522 ms. Afterwards the stock of all 200 test products matched their transactions exactly, and every one of the 269,546 confirmed orders was in the transaction log.
 
 The summary of that run is in [`summary.txt`](loadtest/results/one-hour/summary.txt). The JMeter report with its charts is in `loadtest/results/one-hour/report`; open its `index.html` in a browser after cloning, because GitHub shows only its source.
+
+In the run with 1,000 simultaneous users, the slowest response took 418 ms and low-stock alerts arrived within 0.55 seconds.
 
 In the PostgreSQL failover test, new orders were refused for about 16 seconds and none of the 2,405 confirmed orders was lost.
 
